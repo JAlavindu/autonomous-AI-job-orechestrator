@@ -1,0 +1,40 @@
+# Secrets & local config: never put these in an image
+.env
+.env.*
+!.env.example
+
+# Version control, editors, local Python environments
+.git
+.gitignore
+.venv
+venv
+env
+.vscode
+.idea
+.claude
+**/__pycache__
+**/*.pyc
+.pytest_cache
+
+# Data the app writes at runtime (mounted as a volume instead)
+data/
+
+# Documents, not needed at runtime
+*.pdf
+*.md
+docs/
+
+# Dev/test/offline tools not needed in the runtime image
+tests/
+loadtest/
+train_model.py
+benchmark.py
+benchmark_results.json
+results.txt
+test_dag.py
+test_script.py
+
+# Container definitions themselves
+Dockerfile
+docker-compose*.yml
+.dockerignore
