@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A distributed job orchestrator with an optional RL (DQN) scheduler. FastAPI control-plane API + PostgreSQL (source of truth) + Redis Streams (work queue/leases) + isolated per-job subprocess runners + a Streamlit dashboard. Multi-tenant with API-key/JWT auth and per-tenant quotas.
+A distributed job orchestrator with an optional RL (DQN) scheduler. FastAPI control-plane API + PostgreSQL (source of truth) + Redis Streams (work queue/leases) + isolated per-job subprocess runners + a queue-depth worker autoscaler + a Streamlit dashboard. Multi-tenant with API-key/JWT auth and per-tenant quotas.
 
 Two docs in the repo are **historical, not current**:
 - `README.md` describes the early prototype (Redis as the only datastore, no auth, no Postgres) — its Quick Start commands work but its architecture claims are outdated. Trust this file and the code.
-- `REAL_WORLD_BUILD_PLAN.md` is a roadmap written as a code review of that prototype. Phases 0–2 (Postgres persistence, Redis Streams with leases/DLQ, retries, AuthN/AuthZ, multi-tenancy) are fully implemented, and Phase 3's first increment (isolated runner + per-job resource limits) is done. Still outstanding from Phase 3: worker autoscaling by queue depth, resource features in the DQN state vector, and a `DockerRunner` behind `RUNNER=docker`. Treat the doc as background on *why* things are shaped this way — check current code before trusting a specific item.
+- `REAL_WORLD_BUILD_PLAN.md` is a roadmap written as a code review of that prototype. Phases 0–2 (Postgres persistence, Redis Streams with leases/DLQ, retries, AuthN/AuthZ, multi-tenancy) are fully implemented, and Phase 3 is mostly done: isolated runner, per-job resource limits, and worker autoscaling by queue depth are all built and verified live. Still outstanding from Phase 3: resource features in the DQN state vector, and a `DockerRunner` behind `RUNNER=docker`. Treat the doc as background on *why* things are shaped this way — check current code before trusting a specific item.
 
 ## Commands
 
@@ -24,20 +24,21 @@ python src/orchestrator/worker.py [worker-id]  # a worker (run more for concurre
 streamlit run src/dashboard/app.py           # dashboard at :8501
 ```
 
-Docker Compose (full stack: api, worker, dashboard, redis, postgres):
+Docker Compose (full stack: api, worker, autoscaler, dashboard, redis, postgres):
 ```bash
 docker-compose up --build
-docker-compose up -d --scale worker=3        # scale workers
+docker-compose up -d --scale worker=3        # scale workers manually (autoscaler does this for you)
 docker-compose --profile prod up --build     # immutable-image prod profile (no bind mounts)
+docker ps --filter "label=orchestrator.autoscaled=true"   # see autoscaler-created workers
 ```
 
 Tests:
 ```bash
-python -m pytest                 # full suite (69 tests, ~90s; uses sqlite in-memory via tests/conftest.py)
+python -m pytest                 # full suite (76 tests, ~90s; uses sqlite in-memory via tests/conftest.py)
 python -m pytest tests/test_worker.py -q
 python -m pytest tests/test_worker.py::test_failed_job_is_not_overwritten_as_completed
 ```
-Tests need no infrastructure: `api_client` in `tests/conftest.py` swaps in an in-memory SQLite session factory and a fresh `JobManager`/`ApiKeyService`. Infra-dependent tests **auto-skip** when their backend is unreachable: `test_db_schema.py` (needs Postgres at `DATABASE_URL`), `test_stream_queue.py` (needs Redis at `REDIS_HOST`/`REDIS_PORT`), and the memory-limit test in `test_subprocess_runner.py` (needs Unix `setrlimit`; always skips on Windows). A green run on a bare Windows machine is 64 passed / 5 skipped — those skips are unverified surface, not passing tests. `test_subprocess_runner.py` spawns real child interpreters, so it is slower than the rest.
+Tests need no infrastructure: `api_client` in `tests/conftest.py` swaps in an in-memory SQLite session factory and a fresh `JobManager`/`ApiKeyService`. Infra-dependent tests **auto-skip** when their backend is unreachable: `test_db_schema.py` (needs Postgres at `DATABASE_URL`), `test_stream_queue.py` (needs Redis at `REDIS_HOST`/`REDIS_PORT`), and the memory-limit test in `test_subprocess_runner.py` (needs Unix `setrlimit`; always skips on Windows). A green run on a bare Windows machine is 71 passed / 5 skipped — those skips are unverified surface, not passing tests. `test_subprocess_runner.py` spawns real child interpreters, so it is slower than the rest.
 
 DB migrations:
 ```bash
@@ -51,7 +52,7 @@ RL / benchmarking (optional, not required for normal API/worker operation):
 python train_model.py     # offline DQN training -> writes ai_brain.pth (RL_MODEL_PATH)
 python benchmark.py       # AI vs FIFO vs strict-priority, writes benchmark_results.json
 python test_dag.py        # live DAG dependency smoke test (needs the stack running)
-python test_script.py     # floods the live queue with random jobs (needs the stack running)
+python test_script.py     # floods the live queue with 50 random jobs (needs the stack running; sends X-API-Key from ORCHESTRATOR_API_KEY, defaulting to the dev bootstrap key)
 ```
 
 There is no configured linter/formatter/type-checker in this repo (no pyproject.toml, no ruff/mypy config) — don't assume one when validating changes.
@@ -78,6 +79,9 @@ There is no configured linter/formatter/type-checker in this repo (no pyproject.
 
 Consequence: on Windows dev boxes only the timeout is actually enforced; memory/CPU caps require a Unix worker (the Docker `worker` container). The runner returns the same `ExecutionResult` dataclass as executors, so nothing downstream of the worker changed. Tests patch the seam as `worker.runner.run` (see `test_worker.py`).
 
+### Worker autoscaling (Phase 3)
+`src/orchestrator/autoscaler.py` runs as its own compose service (`autoscaler`) with `/var/run/docker.sock` mounted. Every `AUTOSCALE_INTERVAL_SECONDS` it measures backlog (`get_backlog`: Postgres `PENDING` count + the consumer group's `lag` from `XINFO GROUPS`), computes `compute_desired_workers` (ceil(backlog / `AUTOSCALE_BACKLOG_PER_WORKER`), clamped to [`AUTOSCALE_MIN_WORKERS`, `AUTOSCALE_MAX_WORKERS`]), and acts via `DockerWorkerScaler`: scale-up **clones the running compose-managed worker container** (image/env/binds/network copied from its attrs — config is never duplicated in code) with a unique consumer name (`worker-auto-<hex>`; duplicate consumer names would corrupt consumer-group semantics) and the label `orchestrator.autoscaled=true`; scale-down stops/removes **only** containers carrying that label, newest first — the compose-managed worker is the template and is never touched. Scale-up is immediate; scale-down requires the backlog to stay low for `AUTOSCALE_SCALE_DOWN_COOLDOWN_SECONDS` (hysteresis; a backlog spike mid-cooldown resets the timer — see `test_autoscaler.py`). Decision logic (`compute_desired_workers`, `Autoscaler.step`) is pure/injected for testing; a killed clone's in-flight job is recovered by the normal lease-expiry + `XAUTOCLAIM` path. On Kubernetes this whole service would be replaced by KEDA/HPA.
+
 Executors (`src/orchestrator/executors/`) are dispatched by `payload["type"]` against **both** a global `EXECUTOR_ALLOWLIST` and a per-tenant allowlist (`tenant_policy.executor_allowlist_for`, stored on `TenantRow.executor_allowlist`) — a job is only runnable if its type is in both. `shell` (arbitrary `subprocess.run(shell=True)`) and `python` (arbitrary module import) are RCE-capable and are **off by default**; only `sleep` is allowlisted out of the box. Isolation reduces blast radius but is not a sandbox — allowlisting is still the security boundary.
 
 ### RL scheduler
@@ -97,6 +101,7 @@ Executors (`src/orchestrator/executors/`) are dispatched by `payload["type"]` ag
 - `datetime.utcnow()` is used throughout (`job_manager`, `auth/service`) and emits deprecation warnings on Python 3.12+; prefer `datetime.now(timezone.utc)` in new code.
 - On Windows, the runner's memory/CPU limits are silent no-ops — only the wall-clock timeout protects the worker. The `setrlimit` path is verified on Linux via `docker-compose exec worker python -m pytest tests/test_subprocess_runner.py` (all 5 tests run there, no skips).
 - The worker logs periodic `redis.exceptions.TimeoutError` tracebacks while idle-polling the stream — caught and harmless (jobs still process normally), but noisy.
+- The autoscaler can only scale up while the compose-managed `worker` container is running — it is the clone template; if it's down, scale-up logs an error and skips. The autoscaler also does nothing without the `/var/run/docker.sock` mount (dev-only privilege: that socket is root-equivalent control of Docker).
 - `requirements.txt` must stay ASCII/UTF-8: PowerShell's `>`/`>>` redirection writes UTF-16, which Linux pip cannot parse (this broke the Docker build once). Use `pip freeze | Out-File requirements.txt -Encoding utf8`. The Docker image is `python:3.14-slim` to match the environment the pins were frozen on.
 
 ### Logs & output storage

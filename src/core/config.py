@@ -1,7 +1,13 @@
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        # .env is shared with docker compose (e.g. POSTGRES_PASSWORD), so it may
+        # hold keys this class doesn't define. Ignore them instead of crashing.
+        extra="ignore",
+    )
     PROJECT_NAME: str = "Autonomous AI Job Orchestrator"
     API_V1_STR: str = "/api/v1"
 
@@ -13,6 +19,14 @@ class Settings(BaseSettings):
     EXECUTOR_ALLOWLIST: str = "sleep"
     SCHEDULER_MODE: str = "heuristic"
     LOG_LEVEL: str = "INFO"
+    # --- Phase 0 operability ---
+    SERVICE_NAME: str = "orchestrator"   # stamped on every log line; set per container
+    LOG_FORMAT: str = "json"             # json (containers) | text (local dev)
+    # Worker identity = Redis consumer name; must be unique per running worker.
+    # Resolution order: CLI argv[1] > WORKER_ID > hostname.
+    WORKER_ID: str = ""
+    WORKER_METRICS_PORT: int = 8001      # worker's Prometheus port; 0 disables
+    DB_CONNECT_TIMEOUT_SECONDS: int = 5
 
     # --- Phase 3 isolated runner ---
     RUNNER: str = "subprocess"  # subprocess | docker (future)
@@ -109,9 +123,6 @@ class Settings(BaseSettings):
     @property
     def executor_allowlist(self) -> set[str]:
         return {e.strip() for e in self.EXECUTOR_ALLOWLIST.split(",") if e.strip()}
-
-    class Config:
-        env_file = ".env"
 
 
 settings = Settings()
